@@ -1,18 +1,12 @@
 -- Run from the repository root:
 --   nvim --headless --clean -l tests/run.lua
--- smear-cursor.nvim is found in lazy.nvim's folder, or set SMEAR_CURSOR_PATH.
 
 local root = vim.fn.getcwd()
-local smear_path = vim.env.SMEAR_CURSOR_PATH
-if not smear_path then
-	-- --clean changes nothing about where data lives, so this finds lazy's copy
-	smear_path = vim.fn.stdpath("data") .. "/lazy/smear-cursor.nvim"
-end
 vim.opt.runtimepath:prepend(root)
-vim.opt.runtimepath:prepend(smear_path)
 
-local config = require("cursor_flair.config")
-local heat = require("cursor_flair.heat")
+local color = require("rainbow_road.color")
+local config = require("rainbow_road.config")
+local road = require("rainbow_road.road")
 
 local failures, total = 0, 0
 local function test(name, body)
@@ -34,164 +28,160 @@ local function raises(body, text)
 	assert(tostring(message):find(text, 1, true), "message was: " .. tostring(message))
 end
 
--- Heat after typing steadily at `speed` WPM for `seconds`
-local function typed(speed, seconds, wpm, half_life, cap)
-	local value, step = 0, 1 / heat.chars_per_second(speed)
-	for _ = 1, math.floor(seconds / step) do
-		value = math.min(cap or 1, heat.decay(value, step, half_life) + heat.gain(wpm, half_life))
-	end
-	return value
+local options = config.resolve({})
+
+test("hsv gives the primary colors and wraps around", function()
+	equal(color.hsv(0, 1, 1), "#FF0000")
+	equal(color.hsv(120, 1, 1), "#00FF00")
+	equal(color.hsv(240, 1, 1), "#0000FF")
+	equal(color.hsv(360, 1, 1), "#FF0000")
+	equal(color.hsv(-120, 1, 1), "#0000FF")
+	equal(color.hsv(60, 0, 1), "#FFFFFF")
+	equal(color.mix("#000000", "#FFFFFF", 0.5), "#808080")
+end)
+
+test("neighbours differ by the spread and the rainbow slides with time", function()
+	equal(road.hue(3, 0, options) - road.hue(2, 0, options), options.spread)
+	equal(road.hue(1, 1, options), (options.spread + options.flow) % 360)
+	assert(road.hue(7, 123.4, options) < 360)
+end)
+
+test("strength drops with age and with rank", function()
+	equal(road.strength(0, 0, options), 1)
+	assert(road.strength(1, 0, options) < road.strength(0.5, 0, options))
+	assert(road.strength(0, 5, options) < road.strength(0, 2, options))
+	equal(road.strength(0, options.length, options), 0)
+	equal(road.strength(options.lifetime / 1000, 0, options), 0)
+end)
+
+test("defaults work and bad options are named", function()
+	config.resolve()
+	config.resolve({ length = 10, lane = false })
+	raises(function() config.resolve({ colour = 1 }) end, "unknown option `colour`")
+	raises(function() config.resolve({ length = 0 }) end, "`length`")
+	raises(function() config.resolve({ length = 2.5 }) end, "whole number")
+	raises(function() config.resolve({ saturation = 2 }) end, "`saturation`")
+	raises(function() config.resolve({ lane = "wavy" }) end, "`lane`")
+	raises(function() config.resolve({ enabled = "yes" }) end, "`enabled`")
+end)
+
+local function fresh_buffer(lines)
+	local buffer = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_lines(buffer, 0, -1, false, lines)
+	return buffer
 end
 
-test("slow and fast typists reach the same stages at their own speed", function()
-	local stages = config.resolve({}).stages
-	for _, wpm in ipairs({ 30, 80, 140 }) do
-		equal(heat.stage_index(typed(wpm, 6, wpm, 1.5), stages), 4, "full speed at " .. wpm)
-		equal(heat.stage_index(typed(wpm * 0.5, 10, wpm, 1.5), stages), 2, "half speed at " .. wpm)
-		equal(heat.stage_index(typed(wpm * 0.2, 10, wpm, 1.5), stages), 1, "slow at " .. wpm)
-	end
-end)
-
-test("sparks stay off below spark_wpm and turn on at it", function()
-	local function sparks(speed)
-		return heat.spark_rate(typed(speed, 6, 80, 1.5), 80, 60, { 60, 300 })
-	end
-	equal(sparks(45), nil, "below")
-	assert(sparks(60), "expected sparks at the threshold speed")
-	assert(sparks(80) > sparks(60), "expected more sparks when faster")
-end)
-
-test("spark_wpm above wpm is still reachable", function()
-	local cap = heat.cap(50, 80)
-	assert(heat.spark_rate(typed(80, 6, 50, 1.5, cap), 50, 80, { 60, 300 }), "expected sparks")
-	equal(heat.spark_rate(typed(50, 6, 50, 1.5, cap), 50, 80, { 60, 300 }), nil, "at wpm")
-end)
-
-test("spark_wpm = false turns sparks off", function()
-	equal(config.resolve({ spark_wpm = false }).spark_wpm, false)
-	equal(heat.spark_rate(1, 80, false, { 60, 300 }), nil)
-end)
-
-test("defaults and overrides", function()
-	equal(config.resolve({ wpm = 80 }).spark_wpm, 52, "spark_wpm")
-	local result = config.resolve({ stages = { { at = 0.5, color = "#000000" }, { at = 0 } } })
-	equal(#result.stages, 2, "stages are replaced, not merged")
-	equal(result.stages[1].at, 0, "stages are sorted")
-	equal(config.resolve({ sparks = { gravity = 5 } }).sparks.lifetime, 900, "other spark options kept")
-	equal(config.resolve({}).sparks.chunky, false)
-end)
-
-test("bad options are rejected", function()
-	raises(function()
-		config.resolve({ wpm = -1 })
-	end, "`wpm`")
-	raises(function()
-		config.resolve({ wmp = 80 })
-	end, "unknown option `wmp`")
-	raises(function()
-		config.resolve({ stages = { { at = 0, color = "#12" } } })
-	end, "color")
-end)
-
-local smear = require("smear_cursor")
-smear.setup({ cursor_color = "#CC338B" })
-local flair = require("cursor_flair")
-
-local function burst(count, gap, start)
-	for i = 0, count - 1 do
-		flair.add_keystroke(start + i * gap)
-	end
-	return start + (count - 1) * gap
+local function marks_in(buffer)
+	local namespace = vim.api.nvim_create_namespace("rainbow_road_marks")
+	return vim.api.nvim_buf_get_extmarks(buffer, namespace, 0, -1, { details = true })
 end
 
-test("typing changes smear-cursor, cooling restores it", function()
-	flair.setup({ wpm = 80 })
-	local before = { smear.cursor_color, smear.max_length_insert_mode, smear.particles_enabled, smear.particle_max_num }
-
-	local last = burst(60, 0.15, 100)
-	equal(flair.status().stage, 4, "stage")
-	equal(smear.cursor_color, "#FFF4D6", "color")
-	equal(smear.max_length_insert_mode, 10, "trail")
-	equal(smear.particles_enabled, true, "particles")
-	equal(smear.min_distance_emit_particles, 0, "spark distance")
-
-	flair.tick(last + 60)
-	equal(flair.status().heat, 0, "heat")
-	equal(smear.cursor_color, before[1], "color restored")
-	equal(smear.max_length_insert_mode, before[2], "trail restored")
-	equal(smear.particles_enabled, before[3], "particles restored")
-	equal(smear.particle_max_num, before[4], "particle limit restored")
+test("characters join the road, change color, and leave when faded", function()
+	road.clear()
+	local buffer = fresh_buffer({ "abc" })
+	for column = 0, 2 do
+		road.add(buffer, 0, column, column + 1, 0, options)
+	end
+	equal(road.count(), 3, "on the road")
+	local first = marks_in(buffer)[1][4].hl_group
+	road.update(0.5, options)
+	local later = marks_in(buffer)[1][4].hl_group
+	assert(first ~= later, "color did not change: " .. first)
+	road.update(options.lifetime / 1000 + 0.1, options)
+	equal(road.count(), 0, "after the lifetime")
+	equal(#marks_in(buffer), 0, "extmarks left")
 end)
 
-test("warm without sparks emits nothing", function()
-	flair.setup({ wpm = 80, spark_wpm = 200 })
-	burst(12, 0.15, 200)
-	equal(smear.particle_max_num, 0)
-	flair.disable()
+test("the newest characters get a lane and bold, older ones do not", function()
+	road.clear()
+	local text = string.rep("x", 12)
+	local buffer = fresh_buffer({ text })
+	for column = 0, 11 do
+		road.add(buffer, 0, column, column + 1, 0, options)
+	end
+	road.update(0, options)
+	local newest = marks_in(buffer)
+	table.sort(newest, function(a, b) return a[3] < b[3] end)
+	local head = vim.api.nvim_get_hl(0, { name = newest[12][4].hl_group, link = false })
+	local tail = vim.api.nvim_get_hl(0, { name = newest[1][4].hl_group, link = false })
+	assert(head.bold and head.undercurl and head.sp, "head should be bold with a lane: " .. vim.inspect(head))
+	assert(not tail.bold and not tail.undercurl, "tail should be plain: " .. vim.inspect(tail))
 end)
 
-test("disable restores settings, and a custom smear option applies", function()
-	flair.setup({ wpm = 80, stages = { { at = 0, smear = { damping_insert_mode = 0.6 } } } })
-	local original = require("smear_cursor.config").damping_insert_mode
-	burst(3, 0.15, 300)
-	equal(smear.damping_insert_mode, 0.6)
-	flair.disable()
-	equal(smear.damping_insert_mode, original)
+test("the road is no longer than its length", function()
+	road.clear()
+	local short = config.resolve({ length = 5 })
+	local buffer = fresh_buffer({ string.rep("y", 20) })
+	for column = 0, 19 do
+		road.add(buffer, 0, column, column + 1, 0, short)
+		road.update(0, short)
+	end
+	assert(road.count() <= 5, "count was " .. road.count())
 end)
 
-test("spark options reach smear-cursor and amount scales them", function()
-	flair.setup({ wpm = 80, sparks = { amount = 2, speed = 33, chunky = true } })
-	burst(60, 0.15, 350)
-	equal(smear.particle_max_num, 1200, "count")
-	equal(smear.legacy_computing_symbols_support, true, "chunky")
-	equal(smear.particles_per_second, 2800, "rate")
-	equal(smear.particle_max_initial_velocity, 33, "speed")
-	flair.disable()
-	equal(smear.particle_max_initial_velocity, require("smear_cursor.config").particle_max_initial_velocity)
-	raises(function()
-		config.resolve({ sparks = { amount = -1 } })
-	end, "sparks.amount")
+test("the lane can be turned off", function()
+	road.clear()
+	local plain = config.resolve({ lane = false })
+	local buffer = fresh_buffer({ "z" })
+	road.add(buffer, 0, 0, 1, 0, plain)
+	local hl = vim.api.nvim_get_hl(0, { name = marks_in(buffer)[1][4].hl_group, link = false })
+	assert(not hl.undercurl and not hl.underline and not hl.sp, vim.inspect(hl))
 end)
 
-test("unknown smear option is rejected", function()
-	raises(function()
-		flair.setup({ stages = { { at = 0, smear = { nope = 1 } } } })
-	end, "`nope`")
+test("deleted text leaves the road without an error", function()
+	road.clear()
+	local buffer = fresh_buffer({ "hello" })
+	road.add(buffer, 0, 4, 5, 0, options)
+	vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { "" })
+	road.update(0.3, options)
+	equal(road.count(), 0)
 end)
 
-test("tint_cursor adds to guicursor and removes itself", function()
-	flair.setup({ wpm = 80, tint_cursor = true })
-	local original = vim.o.guicursor
-	burst(60, 0.15, 400)
-	assert(vim.startswith(vim.o.guicursor, "a:CursorFlair"), vim.o.guicursor)
-	flair.disable()
-	equal(vim.o.guicursor, original)
+test("a new colorscheme makes the groups again", function()
+	road.clear()
+	local buffer = fresh_buffer({ "q" })
+	road.add(buffer, 0, 0, 1, 0, options)
+	local name = marks_in(buffer)[1][4].hl_group
+	vim.cmd("highlight clear")
+	road.refresh()
+	road.update(0, options)
+	local hl = vim.api.nvim_get_hl(0, { name = marks_in(buffer)[1][4].hl_group, link = false })
+	assert(hl.fg, "group has no color after refresh: " .. name)
 end)
 
-test("real keystrokes in insert mode add heat", function()
+-- A real editor in a child process, typing through the keyboard path
+local function start_child(setup)
 	local child = vim.fn.jobstart({ vim.v.progpath, "--embed", "--headless", "--clean" }, { rpc = true })
-	vim.rpcrequest(child, "nvim_exec_lua", [[
-		local root, smear_path = ...
-		vim.opt.runtimepath:prepend(root)
-		vim.opt.runtimepath:prepend(smear_path)
-		require("smear_cursor").setup({})
-		require("cursor_flair").setup({ wpm = 80, half_life = 1000 })
-	]], { root, smear_path })
-	local function heat_value()
-		vim.wait(100)
-		return vim.rpcrequest(child, "nvim_exec_lua", "return require('cursor_flair').status().heat", {})
+	local function lua(code, ...)
+		return vim.rpcrequest(child, "nvim_exec_lua", code, { ... })
 	end
+	lua("vim.opt.runtimepath:prepend((...)); require('rainbow_road').setup(" .. setup .. ")", root)
+	return child, lua
+end
 
-	vim.rpcrequest(child, "nvim_input", "jjkk")
-	equal(heat_value(), 0, "normal mode")
+test("typing in a real editor puts the text on the road and leaves it unchanged", function()
+	local child, lua = start_child("{ lifetime = 400 }")
+	vim.rpcrequest(child, "nvim_input", "ihello road")
+	assert(vim.wait(1000, function()
+		return lua("return require('rainbow_road.road').count()") >= 8
+	end, 20), "expected characters on the road")
+	equal(vim.rpcrequest(child, "nvim_get_current_line"), "hello road", "text")
+	assert(vim.wait(3000, function()
+		return lua("return require('rainbow_road.road').count()") == 0
+	end, 50), "expected the road to empty")
+	vim.rpcrequest(child, "nvim_input", "<Esc>")
+	equal(lua("return vim.v.errmsg"), "", "no errors")
+	vim.fn.jobstop(child)
+end)
+
+test("filetypes can be turned off", function()
+	local child, lua = start_child("{ filetypes_disabled = { 'markdown' } }")
+	vim.rpcrequest(child, "nvim_command", "set filetype=markdown")
 	vim.rpcrequest(child, "nvim_input", "ihello")
-	local after = heat_value()
-	local expected = 5 * heat.gain(80, 1000)
-	assert(math.abs(after - expected) < expected * 0.05, "five characters, got " .. after .. " of " .. expected)
-	vim.rpcrequest(child, "nvim_input", "<Left><BS><Esc>")
-	assert(heat_value() <= after, "special keys must not add heat")
+	vim.wait(300)
+	equal(lua("return require('rainbow_road.road').count()"), 0)
 	vim.fn.jobstop(child)
 end)
 
 io.stdout:write(("\n%d of %d passed\n"):format(total - failures, total))
-os.exit(failures == 0 and 0 or 1)
+vim.cmd(failures == 0 and "qa!" or "cquit 1")
